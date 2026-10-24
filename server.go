@@ -7,6 +7,7 @@ import (
 	"log"
 	"net"
 	"sync"
+	"time"
 )
 
 // server accepts TCP connections and handles each one in its own goroutine
@@ -33,6 +34,7 @@ func (s *Server) Start() error {
 		return err
 	}
 	s.listener = ln
+	s.store.StartSweeper(100 * time.Millisecond)
 	log.Printf("listening on %s", ln.Addr())
 
 	s.wg.Add(1) // accept loop is now one tracked task.
@@ -99,7 +101,8 @@ func (s *Server) handleConn(conn net.Conn) {
 	}
 }
 
-// Close stops accepting new connections.
+// Close stops accepting new connections and stops expiry sweeper
 func (s *Server) Close() {
 	s.listener.Close()
+	s.store.Close()
 }

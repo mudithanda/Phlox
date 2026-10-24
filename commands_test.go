@@ -55,7 +55,7 @@ func TestCommandReplies(t *testing.T) {
 		{[]string{"SET", "big", "9223372036854775807"}, "+OK\r\n"},
 		{[]string{"INCR", "big"}, "-ERR increment or decrement would overflow\r\n"},
 		{[]string{"set", "lower", "case"}, "+OK\r\n"},
-		{[]string{"SET", "k", "v", "EX", "10"}, "-ERR syntax error\r\n"},
+		{[]string{"SET", "k", "v", "NX"}, "-ERR syntax error\r\n"},
 		{[]string{"GET", "k"}, "$-1\r\n"}, // the rejected SET stored nothing
 		{[]string{"get"}, "-ERR wrong number of arguments for 'get' command\r\n"},
 		{[]string{"SET", "onlykey"}, "-ERR wrong number of arguments for 'set' command\r\n"},

@@ -2,14 +2,16 @@ package main
 
 import (
 	"fmt"
+	"math"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // handler runs one command. args[0] is the command name itself.
 type handler func(st *Store, w *Writer, args []string)
 
 // command describes one command. arity follows the Redis convention
-//
 //	arity > 0  the command takes exactly that many words (name included)
 //	arity < 0  the command takes at least -arity words
 
@@ -27,6 +29,8 @@ var commands = map[string]command {
 	"EXISTS": {-2, cmdExists},
 	"DBSIZE": {1, cmdDBSize},
 	"INCR":   {2, cmdIncr},
+	"EXPIRE": {3, cmdExpire},
+	"TTL":    {2, cmdTTL},
 }
 
 // execute looks the command up, checks the argument count and runs it
@@ -67,14 +71,62 @@ func cmdEcho(_ *Store, w *Writer, args []string) {
 	w.Bulk(args[1])
 }
 
-// SET key value
+// maxSeconds keeps seconds*time.Second from overflowing a time.Duration
+const maxSeconds = math.MaxInt64 / int64(time.Second)
+
+// parseSeconds parses a seconds argument, it returns a ready-to-send error message without the "ERR" prefix when the text is not usable
+func parseSeconds(s, cmd string) (time.Duration, string) {
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return 0, ErrNotInteger.Error()
+	}
+	if n > maxSeconds || n < -maxSeconds {
+		return 0, fmt.Sprintf("invalid expire time in '%s' command", cmd)
+	}
+	return time.Duration(n) * time.Second, ""
+}
+
+// SET key value [EX seconds]
+// Everything is validated BEFORE the store is touched, so a rejected SET leaves no half-applied change behind
 func cmdSet(st *Store, w *Writer, args []string) {
-	if len(args) > 3 {
+	switch{
+	case len(args) == 3:
+		st.Set(args[1], args[2])
+	case len(args) == 5 && strings.EqualFold(args[3], "EX"):
+		ttl, msg := parseSeconds(args[4], "set")
+		if msg != ""{
+			w.Error("ERR " + msg)
+			return
+		}
+		if ttl <= 0 {
+			w.Error("ERR invalid expire time in 'set' command")
+			return
+		}
+		st.SetWithTTL(args[1], args[2], ttl)
+	default:
 		w.Error("ERR syntax error")
 		return
 	}
-	st.Set(args[1], args[2])
 	w.SimpleString("OK")
+}
+
+// EXPIRE key seconds -> 1 if the key exists, 0 if not
+func cmdExpire(st *Store, w *Writer, args []string) {
+	ttl, msg := parseSeconds(args[2], "expire")
+	if msg != "" {
+		w.Error("ERR " + msg)
+		return
+	}
+	if st.Expire(args[1], ttl) {
+		w.Integer(1)
+	} else {
+		w.Integer(0)
+	}	
+}
+
+// TTL key -> seconds left, -1 means no expiry or -2 means no such key
+func cmdTTL(st *Store, w *Writer, args []string) {
+	w.Integer(st.TTL(args[1]))
 }
 
 func cmdGet(st *Store, w *Writer, args []string) {
