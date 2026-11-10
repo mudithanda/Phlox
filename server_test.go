@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-func startTestServer(t *testing.T) *Server{
+func startTestServer(t *testing.T) *Server {
 	t.Helper()
 	srv := NewServer("127.0.0.1:0") // port 0 = OS picks a free port
 
@@ -21,13 +21,13 @@ func startTestServer(t *testing.T) *Server{
 	return srv
 }
 
-func dial(t *testing.T, srv *Server) net.Conn{
+func dial(t *testing.T, srv *Server) net.Conn {
 	t.Helper()
 	conn, err := net.Dial("tcp", srv.Addr())
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {conn.Close()})
+	t.Cleanup(func() { conn.Close() })
 	return conn
 }
 
@@ -145,7 +145,7 @@ func TestServerHandlesManyClientsConcurrently(t *testing.T) {
 			conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 
 			got := make([]byte, len("+PONG\r\n"))
-			
+
 			if _, err := io.ReadFull(conn, got); err != nil || string(got) != "+PONG\r\n" {
 				errs <- "bad reply"
 			}

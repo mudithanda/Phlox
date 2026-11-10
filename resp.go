@@ -11,14 +11,14 @@ import (
 
 // Limits -> protect server from clients that announce absured sizes
 const (
-	maxBulkLen = 64 * 1024 * 1024 // longest single to accept
-	maxArrayLen = 1024 * 1024 // most arguments in one command
+	maxBulkLen  = 64 * 1024 * 1024 // longest single to accept
+	maxArrayLen = 1024 * 1024      // most arguments in one command
 )
 
 // ProtocolError means the client sent bytes that are not valid RESP
 // After one, we cannot know where the next message starts, so connextion must be closed
 
-type ProtocolError struct {Msg string}
+type ProtocolError struct{ Msg string }
 
 func (e *ProtocolError) Error() string {
 	return "Protocol Error: " + e.Msg
@@ -53,7 +53,7 @@ func ReadCommand(r *bufio.Reader) ([]string, error) {
 		return nil, protoErr("expected '*' at the satrt of command")
 	}
 
-	n, err := strconv.Atoi(line[1:]) 
+	n, err := strconv.Atoi(line[1:])
 	if err != nil || n > maxArrayLen {
 		return nil, protoErr("invalid multibulk length")
 	}
@@ -115,7 +115,7 @@ func readBulk(r *bufio.Reader) (string, error) {
 
 	// Read exactly n bytes of data plus the closing \r\n. io.ReadFull keeps reading until it has them all
 	// however the network chopped them up.
-	
+
 	buf := make([]byte, n+2)
 	if _, err := io.ReadFull(r, buf); err != nil {
 		return "", unexpectedEOF(err)
@@ -123,7 +123,7 @@ func readBulk(r *bufio.Reader) (string, error) {
 	if buf[n] != '\r' || buf[n+1] != '\n' {
 		return "", protoErr("bulk string not terminated by CRLF")
 	}
-	return string(buf[:n]), nil 
+	return string(buf[:n]), nil
 }
 
 // Once a command has started, running out of bytes is never "normal".
@@ -146,12 +146,12 @@ type Writer struct {
 }
 
 func NewWriter(w io.Writer) *Writer {
-	return &Writer {
+	return &Writer{
 		bw: bufio.NewWriter(w),
 	}
 }
 
-// Simple strings and errors are single lines, so CR/LF inside them would let a caller inject extra replies. 
+// Simple strings and errors are single lines, so CR/LF inside them would let a caller inject extra replies.
 // Replace them with spaces.
 
 var lineSafe = strings.NewReplacer("\r", " ", "\n", " ")
@@ -187,19 +187,18 @@ func (w *Writer) Bulk(s string) {
 }
 
 // Null writes the "no such value" reply: $-1\r\n.
-func(w *Writer) Null() {
+func (w *Writer) Null() {
 	w.bw.WriteString("$-1\r\n")
 }
 
 // ArrayHeader writes *<n>\r\n; the caller then writes n elements.
-func(w *Writer) ArrayHeader(n int) {
+func (w *Writer) ArrayHeader(n int) {
 	w.bw.WriteByte('*')
 	w.bw.WriteString(strconv.Itoa(n))
 	w.bw.WriteString("\r\n")
 }
 
 // Flush sends everything buffered to the client.
-func(w *Writer) Flush() error {
+func (w *Writer) Flush() error {
 	return w.bw.Flush()
 }
-

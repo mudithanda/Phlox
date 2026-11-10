@@ -24,13 +24,13 @@ func TestReadCommandValid(t *testing.T) {
 		{"ping", "*1\r\n$4\r\nPING\r\n", []string{"PING"}},
 		{"set", "*3\r\n$3\r\nSET\r\n$4\r\nname\r\n$5\r\nmudit\r\n", []string{"SET", "name", "mudit"}},
 		{"empty argument", "*2\r\n$4\r\nECHO\r\n$0\r\n\r\n", []string{"ECHO", ""}},
-		
+
 		// The length prefix is what lets an argument contain \r\n safely.
-		
+
 		{"argument containing CRLF", "*2\r\n$4\r\nECHO\r\n$6\r\nab\r\ncd\r\n", []string{"ECHO", "ab\r\ncd"}},
 		{"empty array", "*0\r\n", []string{}},
 	}
-	
+
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := parse(tc.input)
@@ -58,7 +58,7 @@ func TestReadCommandProtocolErrors(t *testing.T) {
 		{"header line too long", "*" + strings.Repeat("1", 5000) + "\r\n"},
 	}
 
-	for _, tc := range tests{
+	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := parse(tc.input)
 			var pe *ProtocolError
@@ -96,7 +96,7 @@ func TestReadCommandSurvivesOneByteReads(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	
+
 	if want := []string{"SET", "name", "mudit"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %q, want %q", got, want)
 	}
@@ -145,10 +145,10 @@ func TestWriterEncodesEachType(t *testing.T) {
 		"$0\r\n\r\n" +
 		"$-1\r\n" +
 		"*2\r\n"
-	
-		if buf.String() != want {
-			t.Fatalf("got %q\nwant %q", buf.String(), want)
-		}
+
+	if buf.String() != want {
+		t.Fatalf("got %q\nwant %q", buf.String(), want)
+	}
 }
 
 func TestWriterBulkIsBinarySafe(t *testing.T) {
