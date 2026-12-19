@@ -32,7 +32,7 @@ func TestStoreEmptyValueIsNotMissing(t *testing.T) {
 	}
 }
 
-func TestStoreDeleteCountsOnlyExistingKeys(t *testing.T){
+func TestStoreDeleteCountsOnlyExistingKeys(t *testing.T) {
 	st := NewStore()
 	st.Set("a", "1")
 	st.Set("b", "2")
@@ -95,7 +95,7 @@ func TestStoreIncrOverflow(t *testing.T) {
 	}
 }
 
-// Run with -race. Without the mutex this program is broken 
+// Run with -race. Without the mutex this program is broken
 // Go may even crash with "fatal error: concurrent map writes".
 func TestStoreConcurrentUse(t *testing.T) {
 	st := NewStore()

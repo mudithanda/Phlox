@@ -16,13 +16,57 @@ type Server struct {
 	listener net.Listener
 	wg       sync.WaitGroup
 	store    *Store // shared by every connection
+
+	// aof is nil when persistence is off. execMu makes "apply to the store"
+	// and "append to the log" one step, so the log order is exactly the
+	// order the store applied the commands
+	aof    *AOF
+	execMu sync.Mutex
+
+	// testHook, when set, runs between applying a command and logging it.
+	// Production leaves it nil. Tests use it to widen that window (like the
+	// injectable clock, it is a seam that makes a timing bug testable)
+	testHook func()
 }
 
 func NewServer(addr string) *Server {
 	return &Server{
-		addr: addr,
+		addr:  addr,
 		store: NewStore(),
 	}
+}
+
+// EnableAOF turns persistence on: it replays the file into the store, then opens it for appending
+// Call it before Start
+func (s *Server) EnableAOF(path string, policy FsyncPolicy) error {
+	n, err := ReplayAOF(path, s.store)
+	if err != nil {
+		return err
+	}
+	log.Printf("AOF: replayed %d commands from %s", n, path)
+	a, err := OpenAOF(path, policy)
+	if err != nil {
+		return err
+	}
+	s.aof = a
+	return nil
+}
+
+// exec runs one command and logs it. The lock covers both steps.
+// The reply is only buffered in w; handleConn flushes it after exec returns, so a
+// client never sees "OK" for a write that was not logged
+func (s *Server) exec(w *Writer, args []string) error {
+	s.execMu.Lock()
+	defer s.execMu.Unlock()
+
+	rec := execute(s.store, w, args)
+	if s.testHook != nil {
+		s.testHook()
+	}
+	if rec != nil && s.aof != nil {
+		return s.aof.Append(rec)
+	}
+	return nil
 }
 
 // Start begins listening and returns immediately
@@ -86,7 +130,7 @@ func (s *Server) handleConn(conn net.Conn) {
 				// tell the client why, then hang up.
 				w.Error("ERR Protocol error: " + pe.Msg)
 				w.Flush()
-			case !errors.Is(err, io.EOF):
+			case err != io.EOF:
 				log.Printf("client %s: %v", remote, err)
 			}
 			return
@@ -94,7 +138,12 @@ func (s *Server) handleConn(conn net.Conn) {
 		if len(args) == 0 {
 			continue
 		}
-		execute(s.store, w, args)
+		if err := s.exec(w, args); err != nil {
+			// The write is applied but could not be logged
+			//  Drop the connection without a reply rather than claim success
+			log.Printf("client %s: AOF write failed: %v", remote, err)
+			return
+		}
 		if err := w.Flush(); err != nil {
 			return
 		}
@@ -102,7 +151,14 @@ func (s *Server) handleConn(conn net.Conn) {
 }
 
 // Close stops accepting new connections and stops expiry sweeper
+// and flushes the AOF to disk. Safe to call more than once
 func (s *Server) Close() {
 	s.listener.Close()
 	s.store.Close()
+
+	if s.aof != nil {
+		if err := s.aof.Close(); err != nil {
+			log.Printf("closing AOF: %v", err)
+		}
+	}
 }
