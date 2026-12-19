@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
@@ -37,6 +38,40 @@ var commands = map[string]command{
 	"EXPIRE":    {3, cmdExpire},
 	"PEXPIREAT": {3, cmdPExpireAt},
 	"TTL":       {2, cmdTTL},
+	"TYPE":      {2, cmdType},
+	"LPUSH":     {-3, cmdLPush},
+	"RPUSH":     {-3, cmdRPush},
+	"LPOP":      {2, cmdLPop},
+	"RPOP":      {2, cmdRPop},
+	"LLEN":      {2, cmdLLen},
+	"LRANGE":    {4, cmdLRange},
+	"HSET":      {-4, cmdHSet},
+	"HGET":      {3, cmdHGet},
+	"HDEL":      {-3, cmdHDel},
+	"HGETALL":   {2, cmdHGetAll},
+	"HLEN":      {2, cmdHLen},
+}
+
+// creatingCommands can create a key that don't exist yet.
+// The server logs DEL Key before them in that case
+var creatingCommands = map[string]bool{"LPUSH": true, "RPUSH": true, "HSET": true}
+
+// createsKey returns a key creatingCommand would create or ""
+func createsKey(args []string) string {
+	if len(args) >= 2 && creatingCommands[strings.ToUpper(args[0])] {
+		return args[1]
+	}
+	return ""
+}
+
+// replyErr sends a store error.
+// ErrWrongType carries its own category (WRONGTYPE), every other error gets generic ERR prefix
+func replyErr(w *Writer, err error) {
+	if errors.Is(err, ErrWrongType) {
+		w.Error(err.Error())
+		return
+	}
+	w.Error("ERR " + err.Error())
 }
 
 // execute looks the command up, checks the argument count and runs it
@@ -204,7 +239,11 @@ func cmdTTL(st *Store, w *Writer, args []string) []string {
 }
 
 func cmdGet(st *Store, w *Writer, args []string) []string {
-	v, ok := st.Get(args[1])
+	v, ok, err := st.GetString(args[1])
+	if err != nil {
+		replyErr(w, err)
+		return nil
+	}
 	if !ok {
 		w.Null()
 		return nil
@@ -239,7 +278,7 @@ func cmdDBSize(st *Store, w *Writer, _ []string) []string {
 func cmdIncr(st *Store, w *Writer, args []string) []string {
 	n, at, err := st.incr(args[1])
 	if err != nil {
-		w.Error("ERR " + err.Error())
+		replyErr(w, err)
 		return nil
 	}
 	w.Integer(n)
@@ -248,4 +287,151 @@ func cmdIncr(st *Store, w *Writer, args []string) []string {
 		rec = append(rec, "PXAT", ms(at))
 	}
 	return rec
+}
+
+// TYPE KEY -> +string, +list, +hash or +none
+func cmdType(st *Store, w *Writer, args []string) []string {
+	w.SimpleString(st.Type(args[1]))
+	return nil
+}
+
+func cmdLPush(st *Store, w *Writer, args []string) []string {
+	return pushCmd(st, w, args, true)
+}
+
+func cmdRPush(st *Store, w *Writer, args []string) []string {
+	return pushCmd(st, w, args, false)
+}
+
+// LPUSH/RPUSH key value [value ...] -> :new Length
+func pushCmd(st *Store, w *Writer, args []string, left bool) []string {
+	n, err := st.Push(args[1], left, args[2:]...)
+	if err != nil {
+		replyErr(w, err)
+		return nil
+	}
+	w.Integer(int64(n))
+	return args
+}
+
+func cmdLPop(st *Store, w *Writer, args []string) []string {
+	return popCmd(st, w, args, true)
+}
+
+func cmdRPop(st *Store, w *Writer, args []string) []string {
+	return popCmd(st, w, args, false)
+}
+
+// LPOP/RPOP key -> element or nil if key don't exist
+func popCmd(st *Store, w *Writer, args []string, left bool) []string {
+	v, ok, err := st.Pop(args[1], left)
+	if err != nil {
+		replyErr(w, err)
+		return nil
+	}
+	if !ok {
+		w.Null()
+		return nil // nothing changed, nothing to log
+	}
+	w.Bulk(v)
+	return args
+}
+
+func cmdLLen(st *Store, w *Writer, args []string) []string {
+	n, err := st.LLen(args[1])
+	if err != nil {
+		replyErr(w, err)
+		return nil
+	}
+	w.Integer(int64(n))
+	return nil
+}
+
+// LRANGE key start stop. Like Redis, the two indexes are parsed before the key is looked at,
+// so a bad index wins over a wrong type
+func cmdLRange(st *Store, w *Writer, args []string) []string {
+	start, err1 := strconv.ParseInt(args[2], 10, 64)
+	stop, err2 := strconv.ParseInt(args[3], 10, 64)
+	if err1 != nil || err2 != nil {
+		replyErr(w, ErrNotInteger)
+		return nil
+	}
+
+	items, err := st.LRange(args[1], start, stop)
+	if err != nil {
+		replyErr(w, err)
+		return nil
+	}
+	writeArray(w, items)
+	return nil
+}
+
+func writeArray(w *Writer, items []string) {
+	w.ArrayHeader(len(items))
+	for _, it := range items {
+		w.Bulk(it)
+	}
+}
+
+// HSET key field value [field value ...] -> :number of NEW fields
+func cmdHSet(st *Store, w *Writer, args []string) []string {
+	if (len(args)-2)%2 != 0 { // field without a value
+		wrongArgs(w, "hset")
+		return nil
+	}
+	added, err := st.HSet(args[1], args[2:])
+	if err != nil {
+		replyErr(w, err)
+		return nil
+	}
+	w.Integer(int64(added))
+	return args
+}
+
+func cmdHGet(st *Store, w *Writer, args []string) []string {
+	v, ok, err := st.HGet(args[1], args[2])
+	if err != nil {
+		replyErr(w, err)
+		return nil
+	}
+	if !ok {
+		w.Null()
+		return nil
+	}
+	w.Bulk(v)
+	return nil
+}
+
+// HDEL key field [field ...] -> :number of fields removed
+func cmdHDel(st *Store, w *Writer, args []string) []string {
+	n, err := st.HDel(args[1], args[2:]...)
+	if err != nil {
+		replyErr(w, err)
+		return nil
+	}
+	w.Integer(int64(n))
+	if n == 0 {
+		return nil
+	}
+	return args
+}
+
+func cmdHGetAll(st *Store, w *Writer, args []string) []string {
+	items, err := st.HGetAll(args[1])
+	if err != nil {
+		replyErr(w, err)
+		return nil
+	}
+	writeArray(w, items)
+	return nil
+}
+
+func cmdHLen(st *Store, w *Writer, args []string) []string {
+	n, err := st.HLen(args[1])
+	if err != nil {
+		replyErr(w, err)
+		return nil
+	}
+	w.Integer(int64(n))
+	return nil
 }

@@ -1,0 +1,10 @@
+name: phlox
+services:
+  phlox:
+    build: .
+    ports:
+      - "6380:6380"
+    volumes:
+      - "phlox-data:/data"
+volumes:
+  phlox-data:

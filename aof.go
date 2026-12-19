@@ -70,15 +70,23 @@ func OpenAOF(path string, policy FsyncPolicy) (*AOF, error) {
 	return a, nil
 }
 
-// Append writes one command record. The whole record goes out in a single Write call
-// so a crash can tear at most the last record
+// Append writes one command record.
 func (a *AOF) Append(args []string) error {
+	return a.AppendMany([][]string{args})
+}
+
+// AppendMany writes several records with single write call, so they are either all in the file or
+// (after a crash) cut off together at the tail.
+// The whole batch goes out in one write, so crash can atmost the last record.
+func (a *AOF) AppendMany(recs [][]string) error {
 	var buf bytes.Buffer
 	w := NewWriter(&buf)
-	w.ArrayHeader(len(args))
 
-	for _, args := range args {
-		w.Bulk(args) // length-prefixed, so any bytes are safe
+	for _, args := range recs {
+		w.ArrayHeader(len(args))
+		for _, args := range args {
+			w.Bulk(args) // length-prefixed, so any bytes are safe
+		}
 	}
 	w.Flush()
 
