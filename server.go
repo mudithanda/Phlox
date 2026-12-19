@@ -13,16 +13,18 @@ import (
 type Server struct {
 	addr     string
 	listener net.Listener
-	wg sync.WaitGroup
+	wg       sync.WaitGroup
+	store    *Store // shared by every connection
 }
 
 func NewServer(addr string) *Server {
 	return &Server{
 		addr: addr,
+		store: NewStore(),
 	}
 }
 
-// Start begins listening and returns immediately 
+// Start begins listening and returns immediately
 // connections are accepted in the background.
 
 func (s *Server) Start() error {
@@ -46,7 +48,7 @@ func (s *Server) Addr() string {
 func (s *Server) acceptLoop() {
 	defer s.wg.Done()
 
-	for{
+	for {
 		conn, err := s.listener.Accept()
 		if err != nil {
 			// Accept fails once Close() closes the listener -> time to stop.
@@ -68,7 +70,7 @@ func (s *Server) handleConn(conn net.Conn) {
 
 	// The bufio.Reader sits between the socket and the parser. It keeps
 	// bytes that arrived early (the start of the next command) so they are not lost between ReadCommand calls.
-	
+
 	r := bufio.NewReader(conn)
 	w := NewWriter(conn)
 
@@ -90,7 +92,7 @@ func (s *Server) handleConn(conn net.Conn) {
 		if len(args) == 0 {
 			continue
 		}
-		execute(w, args)
+		execute(s.store, w, args)
 		if err := w.Flush(); err != nil {
 			return
 		}
@@ -98,6 +100,6 @@ func (s *Server) handleConn(conn net.Conn) {
 }
 
 // Close stops accepting new connections.
-func (s *Server) Close(){
+func (s *Server) Close() {
 	s.listener.Close()
 }
