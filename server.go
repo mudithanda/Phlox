@@ -59,14 +59,26 @@ func (s *Server) exec(w *Writer, args []string) error {
 	s.execMu.Lock()
 	defer s.execMu.Unlock()
 
+	// Command that can create a key log "DEL KEY" first when the key ia not there yet.
+	// At runtime an expired key counts as missing, but replay keeps expired keys, so without the
+	// DEL the command would pile onto a stale leftover instead of starting from empty.
+	creates := ""
+	if s.aof != nil {
+		creates = createsKey(args)
+	}
+	existed := creates != "" && s.store.Exists(creates) > 0
+
 	rec := execute(s.store, w, args)
 	if s.testHook != nil {
 		s.testHook()
 	}
-	if rec != nil && s.aof != nil {
-		return s.aof.Append(rec)
+	if rec == nil || s.aof == nil {
+		return nil
 	}
-	return nil
+	if creates != "" && !existed {
+		return s.aof.AppendMany([][]string{{"DEL", creates}, rec})
+	}
+	return s.aof.Append(rec)
 }
 
 // Start begins listening and returns immediately

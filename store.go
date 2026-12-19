@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"math"
+	"sort"
 	"strconv"
 	"sync"
 	"time"
@@ -12,12 +13,40 @@ import (
 var (
 	ErrNotInteger = errors.New("value is not an integer or out of range")
 	ErrOverflow   = errors.New("increment or decrement would overflow")
+
+	// ErrWrongType already starts with its category, WRONGTYPE, so the
+	// command layer sends it as is, without the "ERR " prefix
+	ErrWrongType = errors.New("WRONGTYPE Operation against a key holding the wrong kind of value")
 )
 
-// entry is one stored value plus its optional deadline
+// kind says which type of value an entry holds
+type kind uint8
+
+const (
+	kindString kind = iota // zero value so entry{value: v} is a string
+	kindList
+	kindHash
+)
+
+func (k kind) String() string {
+	switch k {
+	case kindList:
+		return "list"
+	case kindHash:
+		return "hash"
+	}
+	return "string"
+}
+
+// entry is one stored value plus its optional deadline.
+// It's a tagged union: kind says which of value, list or hash is in use. The deadline
+// lives outside the value, so expiry works the same for every type.
 // A zero expiresAt means "never expires"
 type entry struct {
-	value     string
+	kind      kind
+	value     string            // kindString
+	list      []string          // kindList
+	hash      map[string]string // kindHash
 	expiresAt time.Time
 }
 
@@ -118,13 +147,47 @@ func (s *Store) SetAt(key, value string, at time.Time) {
 	s.data[key] = entry{value: value, expiresAt: at}
 }
 
-// Get returns the value for key. The bool is false if the key is missing or expired
-// which lets callers tell "missing" apart from "empty string"
+// lookup returns the live entry for key if it holds a value of the wanted kind.
+// A missing key is (zero, false, nil); a key of another kind is ErrWrongType.
+// The caller must hold the lock.
+func (s *Store) lookup(key string, want kind) (entry, bool, error) {
+	e, ok := s.live(key)
+	if !ok {
+		return entry{}, false, nil
+	}
+	if e.kind != want {
+		return entry{}, false, ErrWrongType
+	}
+	return e, true, nil
+}
+
+// GetString returns the string stored at key. The three outcomes are kept
+// apart: missing (false, nil), a value (true, nil), or a key that holds a
+// list or hash (ErrWrongType).
+func (s *Store) GetString(key string) (string, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, ok, err := s.lookup(key, kindString)
+	return e.value, ok, err
+}
+
+// Get is the simple form: the string at key, and false if the key is
+// missing, expired or not a string. Use GetString when the caller must
+// tell "missing" from "wrong type".
 func (s *Store) Get(key string) (string, bool) {
+	v, ok, err := s.GetString(key)
+	return v, ok && err == nil
+}
+
+// Type returns "string", "list", "hash", or "none" for a missing key
+func (s *Store) Type(key string) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e, ok := s.live(key)
-	return e.value, ok
+	if !ok {
+		return "none"
+	}
+	return e.kind.String()
 }
 
 // Delete removes the given keys and returns how many actually existed
@@ -223,7 +286,10 @@ func (s *Store) incr(key string) (int64, time.Time, error) {
 	defer s.mu.Unlock()
 
 	var cur int64
-	e, ok := s.live(key)
+	e, ok, err := s.lookup(key, kindString)
+	if err != nil {
+		return 0, time.Time{}, err
+	}
 	if ok {
 		n, err := strconv.ParseInt(e.value, 10, 64)
 		// Redis only accepts canonical integers: no "+5", "007" or "-0"
@@ -238,6 +304,203 @@ func (s *Store) incr(key string) (int64, time.Time, error) {
 	cur++
 	s.data[key] = entry{value: strconv.FormatInt(cur, 10), expiresAt: e.expiresAt}
 	return cur, e.expiresAt, nil
+}
+
+// Lists. Every method below copies on the way out: it never returns the
+// internal slice, because the caller would read it after the lock is gone
+// while another goroutine changes it.
+
+// Push adds vals to the head (left) or tail of the list at key, creating
+// the list if the key is missing, and returns the new length. Pushing to
+// the head one value at a time means the LAST value ends up first
+func (s *Store) Push(key string, left bool, vals ...string) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, ok, err := s.lookup(key, kindList)
+	if err != nil {
+		return 0, err
+	}
+
+	if !ok {
+		e = entry{kind: kindList}
+	}
+
+	if left {
+		nl := make([]string, 0, len(vals)+len(e.list))
+
+		for i := len(vals) - 1; i >= 0; i-- {
+			nl = append(nl, vals[i])
+		}
+		e.list = append(nl, e.list...)
+	} else {
+		e.list = append(e.list, vals...)
+	}
+	s.data[key] = e //deadline in e is kept
+	return len(e.list), nil
+}
+
+// Pop removes and returns the head (left) or tail element. A missing key
+// gives ("", false, nil). A list that becomes empty is deleted. Like Redis it never
+// keeps an empty list
+func (s *Store) Pop(key string, left bool) (string, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, ok, err := s.lookup(key, kindList)
+	if err != nil || !ok {
+		return "", false, err
+	}
+
+	var v string
+	if left {
+		v = e.list[0]
+		e.list[0] = "" // let the string be garbage collected
+		e.list = e.list[1:]
+	} else {
+		last := len(e.list) - 1
+		v = e.list[last]
+		e.list[last] = ""
+		e.list = e.list[:last]
+	}
+
+	if len(e.list) == 0 {
+		delete(s.data, key)
+	} else {
+		s.data[key] = e
+	}
+	return v, true, nil
+}
+
+// LLen returns the length of the list (0 for missing key)
+func (s *Store) LLen(key string) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, _, err := s.lookup(key, kindList)
+	return len(e.list), err
+}
+
+// LRange returns copy of the elements from start to stop, both inclusive.
+// Negative indexes count from end (-1 is the last element), out-of- range
+// indexes are clamped; start after stop gives an empty result.
+func (s *Store) LRange(key string, start, stop int64) ([]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, ok, err := s.lookup(key, kindList)
+	if err != nil || !ok {
+		return []string{}, err
+	}
+
+	n := int64(len(e.list))
+	if start < 0 {
+		start += n
+	}
+	if stop < 0 {
+		stop += n
+	}
+	if start < 0 {
+		start = 0
+	}
+	if stop >= n {
+		stop = n - 1
+	}
+	if start > stop || start >= n {
+		return []string{}, nil
+	}
+	out := make([]string, stop-start+1)
+	copy(out, e.list[start:stop+1])
+	return out, nil
+}
+
+// ----------
+// HASHES
+// ----------
+
+// HSet stores the field/values pairs (pairs = f1, v1, f2, v2, ...) in hash at key, creating if needed.
+// It returns how many fields were NEW:
+// Replacing the values of existing field does not count.
+func (s *Store) HSet(key string, pairs []string) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, ok, err := s.lookup(key, kindHash)
+	if err != nil {
+		return 0, err
+	}
+
+	if !ok {
+		e = entry{kind: kindHash, hash: make(map[string]string)}
+	}
+	added := 0
+	for i := 0; i+1 < len(pairs); i += 2 {
+		if _, exists := e.hash[pairs[i]]; !exists {
+			added++
+		}
+		e.hash[pairs[i]] = pairs[i+1]
+	}
+	s.data[key] = e
+	return added, nil
+}
+
+// HGet returns value of one field. ok is false if key or field is missing.
+func (s *Store) HGet(key, field string) (string, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, ok, err := s.lookup(key, kindHash)
+	if err != nil || !ok {
+		return "", false, err
+	}
+	v, found := e.hash[field]
+	return v, found, nil
+}
+
+// HDel removes fields and returns how many existed.
+// A hash that becomes empty gets deleted.
+func (s *Store) HDel(key string, fields ...string) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, ok, err := s.lookup(key, kindHash)
+	if err != nil || !ok {
+		return 0, err
+	}
+	removed := 0
+	for _, f := range fields {
+		if _, found := e.hash[f]; found {
+			delete(e.hash, f)
+			removed++
+		}
+	}
+	if len(e.hash) == 0 {
+		delete(s.data, key)
+	}
+	return removed, nil
+}
+
+// HLen returns the number of fields (0 for a missing key)
+func (s *Store) HLen(key string) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, _, err := s.lookup(key, kindHash)
+	return len(e.hash), err
+}
+
+// HGetAll returns f1, v1, f2, v2, ... as a new slice sorted by field.
+// Go randomizes map order, so without sorting the reply(and any test of it) would change from call to call.
+// Redis keeps small hashes in insertion order, in this it is sorted by field.
+func (s *Store) HGetAll(key string) ([]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, ok, err := s.lookup(key, kindHash)
+	if err != nil || !ok {
+		return []string{}, err
+	}
+	names := make([]string, 0, len(e.hash))
+	for f := range e.hash {
+		names = append(names, f)
+	}
+	sort.Strings(names)
+	out := make([]string, 0, 2*len(names))
+	for _, f := range names {
+		out = append(out, f, e.hash[f])
+	}
+	return out, nil
 }
 
 // sweep deletes every expired key -> active expiration. Redis samples a few random keys per cycle to bound CPU
